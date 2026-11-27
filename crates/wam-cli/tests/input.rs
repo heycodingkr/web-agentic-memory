@@ -129,6 +129,7 @@ fn request_fixture(status: &str, body: &str) -> (String, thread::JoinHandle<Stri
                     Err(error) => panic!("fixture request missing: {error}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
