@@ -22,6 +22,7 @@ fn request_event() -> StoredDiagnostic {
         operation: Operation::Unknown,
         error_code: Some(ErrorCode::HttpError),
         error_reason: None,
+        expand_error_reason: None,
         admin_auth: None,
         web_context: None,
         method: "GET".into(),
@@ -363,58 +364,154 @@ async fn json_rejections_never_reflect_untrusted_field_names_or_enum_values() {
 }
 
 #[tokio::test]
-async fn remote_tool_errors_expose_and_store_the_same_trace_for_json_and_sse() {
-    for accept in [
-        "application/json, text/event-stream;q=0.5",
-        "application/json;q=0.5, text/event-stream",
+async fn expand_rejections_preserve_closed_reasons_for_json_and_sse() {
+    let repository = ApplicationRepository::in_memory();
+    repository.ensure_examples().unwrap();
+    let service = Arc::new(WamService::durable(repository).unwrap());
+    let catalog = service.catalog().unwrap();
+    let memory = &catalog.memories[0];
+    let cases = [
+        (
+            json!(["private-sentinel"]),
+            Err(("invalid_arguments", "expand arguments must be an object")),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "private-sentinel":true}),
+            Err(("invalid_arguments", "unknown expand argument")),
+        ),
+        (
+            json!({}),
+            Err(("invalid_memory_id", "memory_id is required")),
+        ),
+        (
+            json!({"memory_id":""}),
+            Err(("invalid_memory_id", "memory_id is required")),
+        ),
+        (
+            json!({"memory_id":11}),
+            Err(("invalid_memory_id", "memory_id is required")),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "level":"2"}),
+            Err(("invalid_level", "level must be 1 or 2")),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "level":257}),
+            Err(("invalid_level", "level must be 1 or 2")),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "version_id":"private-sentinel".repeat(5)}),
+            Err((
+                "invalid_version_id",
+                "version_id must be a nonempty string of at most 64 bytes",
+            )),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "version_id":null}),
+            Err((
+                "invalid_version_id",
+                "version_id must be a nonempty string of at most 64 bytes",
+            )),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "version_id":""}),
+            Err((
+                "invalid_version_id",
+                "version_id must be a nonempty string of at most 64 bytes",
+            )),
+        ),
+        (
+            json!({"memory_id":"private-sentinel", "level":2}),
+            Err(("memory_not_found", "resource not found")),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "version_id":"private-sentinel"}),
+            Err(("memory_not_found", "resource not found")),
+        ),
+        (
+            json!({"memory_id":memory.memory_id, "version_id":memory.version_id, "level":1}),
+            Ok(1),
+        ),
+        (json!({"memory_id":memory.memory_id}), Ok(2)),
+    ];
+    for (accept, sse) in [
+        ("application/json, text/event-stream;q=0.5", false),
+        ("application/json;q=0.5, text/event-stream", true),
     ] {
         let diagnostics = Diagnostics::in_memory();
-        let app = observe(
-            wam_server::router(
-                Arc::new(WamService::durable(ApplicationRepository::in_memory()).unwrap()),
-                Arc::new(DemoTokenAuthenticator::default()),
-            ),
-            diagnostics.clone(),
-        );
-        let trace = random_id();
-        let response = app.oneshot(Request::post("/mcp")
-            .header("content-type", "application/json")
-            .header("accept", accept)
-            .header("mcp-protocol-version", "2025-11-25")
-            .header("x-wam-trace-id", &trace)
-            .body(Body::from(json!({
-                "jsonrpc":"2.0", "id":1, "method":"tools/call",
-                "params":{"name":"web_memory_expand","arguments":{"memory_id":"private-sentinel", "level":999}}
-            }).to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["x-wam-trace-id"], trace);
-        let sse = response.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/event-stream");
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let text = std::str::from_utf8(&bytes).unwrap();
-        let json_text = if sse {
-            text.lines()
-                .find_map(|line| line.strip_prefix("data: "))
-                .unwrap()
-        } else {
-            text
-        };
-        let value: Value = serde_json::from_str(json_text).unwrap();
-        assert_eq!(value["result"]["isError"], true);
-        assert_eq!(value["result"]["_meta"]["trace_id"], trace);
-        diagnostics.flush().unwrap();
-        let rows = diagnostics.recent(10).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].trace_id, trace);
-        assert_eq!(rows[0].operation, Operation::Expand);
-        assert_eq!(rows[0].error_code, Some(ErrorCode::InvalidInput));
-        assert!(
-            !serde_json::to_string(&rows)
-                .unwrap()
-                .contains("private-sentinel")
-        );
+        for (arguments, expected) in &cases {
+            // Each case gets its own admission bucket.
+            let app = observe(
+                wam_server::router(service.clone(), Arc::new(DemoTokenAuthenticator::default())),
+                diagnostics.clone(),
+            );
+            let trace = random_id();
+            let response = app
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("content-type", "application/json")
+                        .header("accept", accept)
+                        .header("mcp-protocol-version", "2025-11-25")
+                        .header("x-wam-trace-id", &trace)
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                                "params":{"name":"web_memory_expand","arguments":arguments}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-wam-trace-id"], trace);
+            assert_eq!(
+                response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream"),
+                sse
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let body = if sse {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap()
+            } else {
+                text
+            };
+            let value: Value = serde_json::from_str(body).unwrap();
+            let result = &value["result"];
+            diagnostics.flush().unwrap();
+            let rows = diagnostics.recent(100).unwrap();
+            let row = rows.iter().find(|row| row.trace_id == trace).unwrap();
+            let stored = serde_json::to_value(row).unwrap();
+            assert_eq!(row.operation, Operation::Expand);
+            assert_eq!(row.source, Source::Mcp);
+            assert_eq!(row.status_code, Some(200));
+            assert_eq!(result["isError"], expected.is_err());
+            match expected {
+                Err((reason, message)) => {
+                    assert_eq!(result["_meta"]["trace_id"], trace);
+                    assert_eq!(result["_meta"]["error_reason"], *reason);
+                    assert_eq!(result["content"][0]["text"], *message);
+                    assert!(stored.get("error_reason").is_none());
+                    assert_eq!(stored["expand_error_reason"], *reason);
+                    assert_eq!(row.error_code, Some(ErrorCode::InvalidInput));
+                }
+                Ok(level) => {
+                    assert_eq!(result["structuredContent"]["level"], *level);
+                    assert_eq!(result["structuredContent"]["version_id"], memory.version_id);
+                    assert!(result["_meta"]["error_reason"].is_null());
+                    assert!(stored.get("expand_error_reason").is_none());
+                    assert_eq!(row.error_code, None);
+                }
+            }
+            assert!(!stored.to_string().contains("private-sentinel"));
+            assert!(!body.contains("private-sentinel"));
+        }
     }
 }
 
@@ -530,7 +627,7 @@ async fn recall_rejections_preserve_closed_reasons_for_json_and_sse() {
 }
 
 #[test]
-fn stored_recall_reasons_are_closed_and_legacy_documents_stay_readable() {
+fn stored_mcp_reasons_are_closed_and_legacy_documents_stay_readable() {
     let legacy = serde_json::to_value(request_event()).unwrap();
     let parsed: StoredDiagnostic = serde_json::from_value(legacy.clone()).unwrap();
     assert!(parsed.valid());
@@ -543,29 +640,58 @@ fn stored_recall_reasons_are_closed_and_legacy_documents_stay_readable() {
 
     let mut document = legacy;
     document["source"] = json!("mcp");
-    document["operation"] = json!("recall");
     document["error_code"] = json!("invalid_input");
     document["status_code"] = json!(200);
-    document["error_reason"] = json!("invalid_url");
-    let parsed: StoredDiagnostic = serde_json::from_value(document.clone()).unwrap();
-    assert!(parsed.valid());
+    document["method"] = json!("POST");
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("diagnostics.sqlite3");
-    {
+    for (operation, field, reason) in [
+        ("recall", "error_reason", "invalid_url"),
+        ("expand", "expand_error_reason", "invalid_level"),
+    ] {
+        document["operation"] = json!(operation);
+        document["event_id"] = json!(random_id());
+        let mut rejected = document.clone();
+        rejected[field] = json!(reason);
+        let parsed: StoredDiagnostic = serde_json::from_value(rejected).unwrap();
+        assert!(parsed.valid());
+        {
+            let store = Diagnostics::sqlite(&path).unwrap();
+            assert!(store.record(parsed));
+            store.flush().unwrap();
+        }
         let store = Diagnostics::sqlite(&path).unwrap();
-        assert!(store.record(parsed));
-        store.flush().unwrap();
+        let rows = store.recent(10).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| document["event_id"] == row.event_id)
+            .unwrap();
+        assert_eq!(serde_json::to_value(row).unwrap()[field], reason);
     }
-    let store = Diagnostics::sqlite(&path).unwrap();
-    assert_eq!(
-        serde_json::to_value(&store.recent(10).unwrap()[0]).unwrap()["error_reason"],
-        "invalid_url"
-    );
 
-    document["error_reason"] = json!("private-sentinel");
+    document["operation"] = json!("recall");
+    document["expand_error_reason"] = json!("invalid_level");
+    let parsed: StoredDiagnostic = serde_json::from_value(document.clone()).unwrap();
+    assert!(!parsed.valid(), "expand reason on a recall record");
+    document["operation"] = json!("expand");
+    document["kind"] = json!("client_error");
+    document["method"] = json!("CLIENT");
+    let parsed: StoredDiagnostic = serde_json::from_value(document.clone()).unwrap();
+    assert!(
+        !parsed.valid(),
+        "an MCP intake event cannot supply a reason"
+    );
+    document["expand_error_reason"] = json!("private-sentinel");
     assert!(serde_json::from_value::<StoredDiagnostic>(document.clone()).is_err());
     let mut intake = payload();
-    intake["error_reason"] = json!("invalid_url");
+    intake["source"] = json!("mcp");
+    intake["operation"] = json!("expand");
+    intake["error_reason"] = json!("invalid_level");
+    assert!(
+        serde_json::from_value::<wam_server::diagnostics::DiagnosticEvent>(intake.clone()).is_err()
+    );
+    intake.as_object_mut().unwrap().remove("error_reason");
+    intake["expand_error_reason"] = json!("invalid_level");
     assert!(serde_json::from_value::<wam_server::diagnostics::DiagnosticEvent>(intake).is_err());
 }
 

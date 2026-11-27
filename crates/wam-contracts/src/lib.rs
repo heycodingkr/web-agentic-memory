@@ -10,6 +10,31 @@ pub const CONTRIBUTION_CONSENT_VERSION: &str = "public-sharing-v1";
 /// Public version for the MCP tool catalog contract, independent of memory data revisions.
 pub const MCP_CATALOG_VERSION: u32 = 1;
 
+/// Allowlisted codes for MCP expand failures. Request values never become reasons.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpandErrorReason {
+    InvalidArguments,
+    InvalidMemoryId,
+    InvalidLevel,
+    InvalidVersionId,
+    MemoryNotFound,
+    ValidationRejected,
+}
+
+impl ExpandErrorReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArguments => "invalid_arguments",
+            Self::InvalidMemoryId => "invalid_memory_id",
+            Self::InvalidLevel => "invalid_level",
+            Self::InvalidVersionId => "invalid_version_id",
+            Self::MemoryNotFound => "memory_not_found",
+            Self::ValidationRejected => "validation_rejected",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpAuthState {

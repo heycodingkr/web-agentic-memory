@@ -250,8 +250,13 @@ fn format_batch(events: &[StoredDiagnostic]) -> (String, String, String) {
         events.len()
     );
     for event in events {
+        let reason = event
+            .error_reason
+            .map(|reason| reason.as_str())
+            .or_else(|| event.expand_error_reason.map(|reason| reason.as_str()))
+            .unwrap_or("unknown");
         text.push_str(&format!(
-            "source={} operation={} error={} status={} duration_ms={} trace_id={} received_at={} error_reason={}",
+            "source={} operation={} error={} status={} duration_ms={} trace_id={} received_at={} error_reason={reason}",
             source_label(&event.source),
             operation_label(&event.operation),
             event
@@ -266,7 +271,6 @@ fn format_batch(events: &[StoredDiagnostic]) -> (String, String, String) {
             event.duration_ms,
             event.trace_id,
             event.received_at,
-            event.error_reason.map(|reason| reason.as_str()).unwrap_or("unknown"),
         ));
         if let Some(context) = &event.web_context {
             text.push_str(&format!(
@@ -373,6 +377,7 @@ mod tests {
             operation: super::super::Operation::Recall,
             error_code: Some(error_code),
             error_reason: None,
+            expand_error_reason: None,
             admin_auth: None,
             web_context: None,
             method: "POST".into(),
@@ -406,18 +411,34 @@ mod tests {
     }
 
     #[test]
-    fn recall_alert_explains_http_200_and_includes_the_closed_reason() {
-        let mut document = serde_json::to_value(event(
-            super::super::Source::Mcp,
-            200,
-            ErrorCode::InvalidInput,
-        ))
-        .unwrap();
-        document["error_reason"] = serde_json::json!("invalid_url");
-        let rejected: StoredDiagnostic = serde_json::from_value(document).unwrap();
-        assert!(is_alertable(&rejected));
-        let (_, _, body) = format_batch(&[rejected]);
-        assert!(body.contains("error_reason=invalid_url"));
+    fn mcp_alert_explains_http_200_and_includes_the_closed_reasons() {
+        let events = [
+            ("recall", "error_reason", "invalid_url"),
+            ("expand", "expand_error_reason", "memory_not_found"),
+        ]
+        .map(|(operation, field, reason)| {
+            let mut document = serde_json::to_value(event(
+                super::super::Source::Mcp,
+                200,
+                ErrorCode::InvalidInput,
+            ))
+            .unwrap();
+            document["operation"] = serde_json::json!(operation);
+            document[field] = serde_json::json!(reason);
+            let rejected: StoredDiagnostic = serde_json::from_value(document).unwrap();
+            assert!(rejected.valid());
+            assert!(is_alertable(&rejected));
+            rejected
+        });
+        let (_, _, body) = format_batch(&events);
+        assert!(body.lines().any(|line| {
+            line.contains("operation=recall error=invalid_input status=200")
+                && line.ends_with("error_reason=invalid_url")
+        }));
+        assert!(body.lines().any(|line| {
+            line.contains("operation=expand error=invalid_input status=200")
+                && line.ends_with("error_reason=memory_not_found")
+        }));
         assert!(body.contains("HTTP status describes transport delivery"));
     }
 

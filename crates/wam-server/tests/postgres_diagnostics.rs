@@ -114,6 +114,7 @@ fn postgres_logger_recovers_a_terminated_connection() {
         operation: Operation::Recall,
         error_code: Some(ErrorCode::InternalError),
         error_reason: None,
+        expand_error_reason: None,
         admin_auth: None,
         web_context: None,
         method: "POST".into(),

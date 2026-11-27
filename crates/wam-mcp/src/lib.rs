@@ -8,8 +8,8 @@ pub mod stdio;
 use serde_json::{Value, json};
 use wam_client::{ApiError, DiagnosticError, DiagnosticOperation, WamApi};
 use wam_contracts::{
-    CONTRIBUTION_CONSENT_VERSION, CreateContributionRequest, MemoryOutcome, OutcomeReportRequest,
-    RecallRequest,
+    CONTRIBUTION_CONSENT_VERSION, CreateContributionRequest, ExpandErrorReason, MemoryOutcome,
+    OutcomeReportRequest, RecallRequest,
 };
 
 pub const SERVER_NAME: &str = "web-agentic-memory";
@@ -182,6 +182,24 @@ fn valid_request_id(id: &Value) -> bool {
 }
 
 pub async fn handle_message<C: WamApi + ?Sized>(client: &C, message: Value) -> Option<Value> {
+    dispatch_message(client, message, &mut None).await
+}
+
+/// Returns the protocol response and the dispatcher's closed expand failure reason, if present.
+pub async fn handle_message_with_expand_reason<C: WamApi + ?Sized>(
+    client: &C,
+    message: Value,
+) -> (Option<Value>, Option<ExpandErrorReason>) {
+    let mut reason = None;
+    let response = dispatch_message(client, message, &mut reason).await;
+    (response, reason)
+}
+
+async fn dispatch_message<C: WamApi + ?Sized>(
+    client: &C,
+    message: Value,
+    expand_error_reason: &mut Option<ExpandErrorReason>,
+) -> Option<Value> {
     let id = message.get("id").filter(|id| valid_request_id(id)).cloned();
     if !valid_request_shape(&message) {
         let trace = client
@@ -274,8 +292,18 @@ pub async fn handle_message<C: WamApi + ?Sized>(client: &C, message: Value) -> O
                         .expand_version(memory_id, level, version_id)
                         .await
                         .map(|result| serde_json::to_value(result).unwrap_or(Value::Null))
-                        .map_err(api_failure),
-                    Err(error) => Err(input_failure(error)),
+                        .map_err(|error| {
+                            let mut failure = api_failure(error);
+                            failure.reason = match error {
+                                ApiError::NotFound => Some(ExpandErrorReason::MemoryNotFound),
+                                ApiError::InvalidInput => {
+                                    Some(ExpandErrorReason::ValidationRejected)
+                                }
+                                _ => None,
+                            };
+                            failure
+                        }),
+                    Err(failure) => Err(failure),
                 },
                 "web_memory_leaderboard" => match no_args(&args) {
                     Ok(()) => client
@@ -354,6 +382,7 @@ pub async fn handle_message<C: WamApi + ?Sized>(client: &C, message: Value) -> O
                     }
                 }),
                 Err(failure) => {
+                    *expand_error_reason = failure.reason;
                     let current_trace = client.last_trace_id();
                     let trace = if current_trace.is_some() && current_trace != previous_trace {
                         current_trace
@@ -384,15 +413,25 @@ pub async fn handle_message<C: WamApi + ?Sized>(client: &C, message: Value) -> O
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 struct ToolFailure {
     message: String,
     diagnostic: DiagnosticError,
+    reason: Option<ExpandErrorReason>,
 }
 
 fn input_failure(message: &str) -> ToolFailure {
     ToolFailure {
         message: message.to_owned(),
         diagnostic: DiagnosticError::InvalidInput,
+        reason: None,
+    }
+}
+
+fn expand_input_failure(reason: ExpandErrorReason, message: &str) -> ToolFailure {
+    ToolFailure {
+        reason: Some(reason),
+        ..input_failure(message)
     }
 }
 
@@ -406,6 +445,7 @@ fn api_failure(error: ApiError) -> ToolFailure {
     ToolFailure {
         message: error.to_string(),
         diagnostic,
+        reason: None,
     }
 }
 
@@ -488,27 +528,32 @@ fn parse_outcome_args(args: &Value) -> Result<(&str, OutcomeReportRequest), &'st
     ))
 }
 
-fn parse_expand_args(args: &Value) -> Result<(&str, u8, Option<&str>), &'static str> {
-    let object = args
-        .as_object()
-        .ok_or("expand arguments must be an object")?;
+fn parse_expand_args(args: &Value) -> Result<(&str, u8, Option<&str>), ToolFailure> {
+    use ExpandErrorReason::{InvalidArguments, InvalidLevel, InvalidMemoryId, InvalidVersionId};
+
+    let object = args.as_object().ok_or_else(|| {
+        expand_input_failure(InvalidArguments, "expand arguments must be an object")
+    })?;
     if object
         .keys()
         .any(|key| !matches!(key.as_str(), "memory_id" | "level" | "version_id"))
     {
-        return Err("unknown expand argument");
+        return Err(expand_input_failure(
+            InvalidArguments,
+            "unknown expand argument",
+        ));
     }
     let memory_id = object
         .get("memory_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-        .ok_or("memory_id is required")?;
+        .ok_or_else(|| expand_input_failure(InvalidMemoryId, "memory_id is required"))?;
     let level = match object.get("level") {
         None => 2,
         Some(value) => match value.as_u64() {
             Some(1) => 1,
             Some(2) => 2,
-            _ => return Err("level must be 1 or 2"),
+            _ => return Err(expand_input_failure(InvalidLevel, "level must be 1 or 2")),
         },
     };
     let version_id = match object.get("version_id") {
@@ -517,7 +562,12 @@ fn parse_expand_args(args: &Value) -> Result<(&str, u8, Option<&str>), &'static 
             value
                 .as_str()
                 .filter(|version| !version.is_empty() && version.len() <= 64)
-                .ok_or("version_id must be a nonempty string of at most 64 bytes")?,
+                .ok_or_else(|| {
+                    expand_input_failure(
+                        InvalidVersionId,
+                        "version_id must be a nonempty string of at most 64 bytes",
+                    )
+                })?,
         ),
     };
     Ok((memory_id, level, version_id))
@@ -848,19 +898,36 @@ mod tests {
         assert_eq!(response["jsonrpc"], "2.0");
         assert_eq!(response["id"], 4);
         assert_eq!(response["result"]["isError"], true);
-        assert_eq!(response["result"]["_meta"]["trace_id"], "a".repeat(32));
+        assert_eq!(
+            response["result"]["_meta"],
+            json!({"trace_id":"a".repeat(32)})
+        );
         assert!(!response.to_string().contains("private-sentinel"));
         assert!(serde_json::from_str::<Value>(&response.to_string()).is_ok());
     }
 
     #[tokio::test]
     async fn api_failure_keeps_its_diagnostic_category_instead_of_becoming_invalid_input() {
-        let response = handle_message(&StubApi, json!({
-            "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"web_memory_recall","arguments":{"url":"https://example.org","keywords":[]}}
-        })).await.unwrap();
-        assert_eq!(response["result"]["isError"], true);
-        assert_eq!(response["result"]["_meta"]["trace_id"], "b".repeat(32));
+        for (name, arguments) in [
+            (
+                "web_memory_recall",
+                json!({"url":"https://example.org","keywords":[]}),
+            ),
+            ("web_memory_expand", json!({"memory_id":"mem-1","level":2})),
+        ] {
+            let (response, reason) = handle_message_with_expand_reason(
+                &StubApi,
+                json!({
+                    "jsonrpc":"2.0","id":5,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments}
+                }),
+            )
+            .await;
+            let response = response.unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(response["result"]["_meta"]["trace_id"], "b".repeat(32));
+            assert_eq!(reason, None);
+        }
     }
 
     #[test]

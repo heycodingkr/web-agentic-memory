@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use wam_contracts::ExpandErrorReason;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -309,6 +310,9 @@ pub struct StoredDiagnostic {
     pub error_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<RecallErrorReason>,
+    // The original error_reason key accepts recall codes only in older releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_error_reason: Option<ExpandErrorReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_auth: Option<AdminAuthAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +365,11 @@ impl StoredDiagnostic {
                 || (self.source == Source::Mcp
                     && self.operation == Operation::Recall
                     && self.error_code == Some(ErrorCode::InvalidInput)))
+            && (self.expand_error_reason.is_none()
+                || (self.kind == "request"
+                    && self.source == Source::Mcp
+                    && self.operation == Operation::Expand
+                    && self.error_code == Some(ErrorCode::InvalidInput)))
     }
 
     pub(crate) fn ordering_timestamp_micros(&self) -> u64 {
@@ -377,6 +386,7 @@ impl StoredDiagnostic {
             operation: event.operation,
             error_code: Some(event.error_code),
             error_reason: None,
+            expand_error_reason: None,
             admin_auth: None,
             web_context: event.web_context,
             method: "CLIENT".into(),
@@ -397,6 +407,7 @@ impl StoredDiagnostic {
             operation: Operation::Unknown,
             error_code: Some(error_code),
             error_reason: None,
+            expand_error_reason: None,
             admin_auth: None,
             web_context: None,
             method: "OTHER".into(),
@@ -420,6 +431,7 @@ impl StoredDiagnostic {
             operation: Operation::Telemetry,
             error_code: None,
             error_reason: None,
+            expand_error_reason: None,
             admin_auth: None,
             web_context: None,
             method: "CLIENT".into(),

@@ -35,7 +35,9 @@ use wam_contracts::{
     OutcomeReportResponse, OwnerUsageResponse, ProfilePutRequest, ProfileResponse, RecallRequest,
     RecallResponse, VocabResponse,
 };
-use wam_mcp::{handle_message, parse_error_response, tool_operation, valid_request_shape};
+use wam_mcp::{
+    handle_message_with_expand_reason, parse_error_response, tool_operation, valid_request_shape,
+};
 
 #[cfg(test)]
 mod tests {
@@ -653,7 +655,8 @@ async fn handle_request<R: Repository, A: Authenticator>(
         diagnostic_error: Mutex::new(None),
         recall_error_reason: Mutex::new(None),
     };
-    let mut protocol_response = handle_message(&api, message).await;
+    let (mut protocol_response, expand_error_reason) =
+        handle_message_with_expand_reason(&api, message).await;
     let error = api.diagnostic_error.lock().ok().and_then(|error| *error);
     let error_reason = if operation == DiagnosticOperation::Recall
         && error == Some(DiagnosticError::InvalidInput)
@@ -668,12 +671,17 @@ async fn handle_request<R: Repository, A: Authenticator>(
     } else {
         None
     };
+    let expand_error_reason = expand_error_reason.filter(|_| {
+        operation == DiagnosticOperation::Expand && error == Some(DiagnosticError::InvalidInput)
+    });
     if let Some(value) = &mut protocol_response {
-        if let Some(reason) = error_reason
-            && value.pointer("/result/isError") == Some(&Value::Bool(true))
-        {
-            value["result"]["_meta"]["error_reason"] = json!(reason.as_str());
-            value["result"]["content"][0]["text"] = json!(reason.guidance());
+        if value.pointer("/result/isError") == Some(&Value::Bool(true)) {
+            if let Some(reason) = error_reason {
+                value["result"]["_meta"]["error_reason"] = json!(reason.as_str());
+                value["result"]["content"][0]["text"] = json!(reason.guidance());
+            } else if let Some(reason) = expand_error_reason {
+                value["result"]["_meta"]["error_reason"] = json!(reason.as_str());
+            }
         }
         wam_mcp::adapt_response(
             value,
@@ -699,6 +707,7 @@ async fn handle_request<R: Repository, A: Authenticator>(
         operation: operation.into(),
         error: error.map(Into::into),
         error_reason,
+        expand_error_reason,
     });
     response
 }
