@@ -35,6 +35,15 @@ impl ExpandErrorReason {
     }
 }
 
+/// Closed protocol-level MCP rejections, independent of tool execution failures.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRpcErrorReason {
+    MethodNotFound,
+    ToolNameRequired,
+    UnknownTool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpAuthState {

@@ -230,10 +230,13 @@ fn is_alertable(event: &StoredDiagnostic) -> bool {
     let Some(error) = &event.error_code else {
         return false;
     };
-    !(error == &ErrorCode::HttpError
+    let routine_http_rejection = error == &ErrorCode::HttpError
         && event
             .status_code
-            .is_some_and(|status| (400..500).contains(&status)))
+            .is_some_and(|status| (400..500).contains(&status));
+    let routine_mcp_rejection =
+        error == &ErrorCode::InvalidInput && event.mcp_rpc_error_reason.is_some();
+    !routine_http_rejection && !routine_mcp_rejection
 }
 
 fn format_batch(events: &[StoredDiagnostic]) -> (String, String, String) {
@@ -378,6 +381,7 @@ mod tests {
             error_code: Some(error_code),
             error_reason: None,
             expand_error_reason: None,
+            mcp_rpc_error_reason: None,
             admin_auth: None,
             web_context: None,
             method: "POST".into(),
@@ -475,8 +479,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batches_closed_metadata_skips_routine_http_rejections_and_persists_checkpoint() {
+    async fn batches_actionable_errors_and_skips_routine_http_and_mcp_rejections() {
+        use super::super::{Operation, Source};
+        use wam_contracts::McpRpcErrorReason::{MethodNotFound, ToolNameRequired, UnknownTool};
+
         let diagnostics = Diagnostics::in_memory();
+        diagnostics.record(event(Source::Web, 404, ErrorCode::HttpError));
+        let mut historical = event(Source::Mcp, 200, ErrorCode::InvalidInput);
+        historical.operation = Operation::Unknown;
+        let historical_trace = historical.trace_id.clone();
+        diagnostics.record(historical);
+        let mut routine_traces = Vec::new();
+        for (reason, status) in [
+            (MethodNotFound, 200),
+            (ToolNameRequired, 200),
+            (UnknownTool, 200),
+            (MethodNotFound, 202),
+        ] {
+            let mut routine = event(Source::Mcp, status, ErrorCode::InvalidInput);
+            routine.operation = Operation::Unknown;
+            routine.mcp_rpc_error_reason = Some(reason);
+            routine_traces.push(routine.trace_id.clone());
+            assert!(diagnostics.record(routine));
+        }
+        let error = event(Source::Mcp, 503, ErrorCode::InternalError);
+        let expected_trace = error.trace_id.clone();
+        diagnostics.record(error);
+        diagnostics.flush().unwrap();
+
         let (mailer, mut sent) = fake_mailer(0);
         let worker = tokio::spawn(run(
             diagnostics.clone(),
@@ -484,18 +514,17 @@ mod tests {
             "alerts@example.test".into(),
             Duration::from_millis(5),
         ));
-        diagnostics.record(event(super::super::Source::Web, 404, ErrorCode::HttpError));
-        let error = event(super::super::Source::Mcp, 503, ErrorCode::InternalError);
-        let expected_trace = error.trace_id.clone();
-        diagnostics.record(error);
-
         let (_, subject, body) = tokio::time::timeout(Duration::from_secs(1), sent.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(subject, "WAM error alert: 1 event(s)");
+        assert_eq!(subject, "WAM error alert: 2 event(s)");
         assert!(body.contains("source=mcp operation=recall error=internal_error status=503"));
         assert!(body.contains(&format!("trace_id={expected_trace}")));
+        assert!(body.contains(&format!("trace_id={historical_trace}")));
+        for trace in routine_traces {
+            assert!(!body.contains(&trace));
+        }
         diagnostics.flush().unwrap();
         assert!(
             diagnostics

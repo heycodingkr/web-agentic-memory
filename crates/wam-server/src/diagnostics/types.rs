@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use wam_contracts::ExpandErrorReason;
+use wam_contracts::{ExpandErrorReason, McpRpcErrorReason};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -314,6 +314,8 @@ pub struct StoredDiagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand_error_reason: Option<ExpandErrorReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_rpc_error_reason: Option<McpRpcErrorReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_auth: Option<AdminAuthAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_context: Option<WebContext>,
@@ -370,6 +372,17 @@ impl StoredDiagnostic {
                     && self.source == Source::Mcp
                     && self.operation == Operation::Expand
                     && self.error_code == Some(ErrorCode::InvalidInput)))
+            && self.mcp_rpc_error_reason.is_none_or(|reason| {
+                self.kind == "request"
+                    && self.source == Source::Mcp
+                    && self.operation == Operation::Unknown
+                    && self.error_code == Some(ErrorCode::InvalidInput)
+                    && self.method == "POST"
+                    && matches!(
+                        (self.status_code, reason),
+                        (Some(200), _) | (Some(202), McpRpcErrorReason::MethodNotFound)
+                    )
+            })
     }
 
     pub(crate) fn ordering_timestamp_micros(&self) -> u64 {
@@ -387,6 +400,7 @@ impl StoredDiagnostic {
             error_code: Some(event.error_code),
             error_reason: None,
             expand_error_reason: None,
+            mcp_rpc_error_reason: None,
             admin_auth: None,
             web_context: event.web_context,
             method: "CLIENT".into(),
@@ -408,6 +422,7 @@ impl StoredDiagnostic {
             error_code: Some(error_code),
             error_reason: None,
             expand_error_reason: None,
+            mcp_rpc_error_reason: None,
             admin_auth: None,
             web_context: None,
             method: "OTHER".into(),
@@ -432,6 +447,7 @@ impl StoredDiagnostic {
             error_code: None,
             error_reason: None,
             expand_error_reason: None,
+            mcp_rpc_error_reason: None,
             admin_auth: None,
             web_context: None,
             method: "CLIENT".into(),

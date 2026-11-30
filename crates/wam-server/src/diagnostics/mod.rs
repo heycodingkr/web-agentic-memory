@@ -25,7 +25,7 @@ pub use types::{
     Source, StoredDiagnostic, WebContext, WebErrorType, WebPage, random_id,
 };
 use types::{now, now_micros, operation};
-use wam_contracts::ExpandErrorReason;
+use wam_contracts::{ExpandErrorReason, McpRpcErrorReason};
 
 /// Closed metadata supplied by the MCP dispatcher, including finite SSE replies.
 #[derive(Clone)]
@@ -34,6 +34,7 @@ pub(crate) struct McpDiagnostic {
     pub error: Option<ErrorCode>,
     pub error_reason: Option<RecallErrorReason>,
     pub expand_error_reason: Option<ExpandErrorReason>,
+    pub rpc_error_reason: Option<McpRpcErrorReason>,
 }
 #[derive(Clone)]
 struct Intake {
@@ -249,7 +250,10 @@ async fn trace_request(
             error_reason: mcp_diagnostic
                 .as_ref()
                 .and_then(|observed| observed.error_reason),
-            expand_error_reason: mcp_diagnostic.and_then(|observed| observed.expand_error_reason),
+            expand_error_reason: mcp_diagnostic
+                .as_ref()
+                .and_then(|observed| observed.expand_error_reason),
+            mcp_rpc_error_reason: mcp_diagnostic.and_then(|observed| observed.rpc_error_reason),
             admin_auth,
             web_context: None,
             method,

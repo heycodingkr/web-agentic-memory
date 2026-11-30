@@ -23,6 +23,7 @@ fn request_event() -> StoredDiagnostic {
         error_code: Some(ErrorCode::HttpError),
         error_reason: None,
         expand_error_reason: None,
+        mcp_rpc_error_reason: None,
         admin_auth: None,
         web_context: None,
         method: "GET".into(),
@@ -648,6 +649,7 @@ fn stored_mcp_reasons_are_closed_and_legacy_documents_stay_readable() {
     for (operation, field, reason) in [
         ("recall", "error_reason", "invalid_url"),
         ("expand", "expand_error_reason", "invalid_level"),
+        ("unknown", "mcp_rpc_error_reason", "unknown_tool"),
     ] {
         document["operation"] = json!(operation);
         document["event_id"] = json!(random_id());
@@ -692,7 +694,139 @@ fn stored_mcp_reasons_are_closed_and_legacy_documents_stay_readable() {
     );
     intake.as_object_mut().unwrap().remove("error_reason");
     intake["expand_error_reason"] = json!("invalid_level");
+    assert!(
+        serde_json::from_value::<wam_server::diagnostics::DiagnosticEvent>(intake.clone()).is_err()
+    );
+    intake
+        .as_object_mut()
+        .unwrap()
+        .remove("expand_error_reason");
+    intake["operation"] = json!("unknown");
+    intake["mcp_rpc_error_reason"] = json!("unknown_tool");
     assert!(serde_json::from_value::<wam_server::diagnostics::DiagnosticEvent>(intake).is_err());
+
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("expand_error_reason");
+    document["operation"] = json!("unknown");
+    document["mcp_rpc_error_reason"] = json!("unknown_tool");
+    let parsed: StoredDiagnostic = serde_json::from_value(document.clone()).unwrap();
+    assert!(
+        !parsed.valid(),
+        "an MCP intake event cannot supply an RPC reason"
+    );
+    document["kind"] = json!("request");
+    document["method"] = json!("POST");
+    document["mcp_rpc_error_reason"] = json!("private-sentinel");
+    assert!(serde_json::from_value::<StoredDiagnostic>(document).is_err());
+}
+
+#[tokio::test]
+async fn remote_mcp_rpc_rejections_preserve_closed_reasons_for_json_and_sse() {
+    let service = Arc::new(WamService::durable(ApplicationRepository::in_memory()).unwrap());
+    let cases = [
+        (
+            json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}),
+            Some(-32601),
+            "method_not_found",
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call"}),
+            Some(-32602),
+            "tool_name_required",
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":17}}),
+            Some(-32602),
+            "tool_name_required",
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+                "name":"private-sentinel","arguments":{"private-sentinel":true}
+            }}),
+            Some(-32602),
+            "unknown_tool",
+        ),
+        (
+            json!({"jsonrpc":"2.0","method":"notifications/private-sentinel"}),
+            None,
+            "method_not_found",
+        ),
+    ];
+    for (accept, sse) in [
+        ("application/json, text/event-stream;q=0.5", false),
+        ("application/json;q=0.5, text/event-stream", true),
+    ] {
+        let diagnostics = Diagnostics::in_memory();
+        for (message, code, reason) in &cases {
+            let app = observe(
+                wam_server::router(service.clone(), Arc::new(DemoTokenAuthenticator::default())),
+                diagnostics.clone(),
+            );
+            let trace = random_id();
+            let response = app
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("content-type", "application/json")
+                        .header("accept", accept)
+                        .header("mcp-protocol-version", "2025-11-25")
+                        .header("x-wam-trace-id", &trace)
+                        .body(Body::from(message.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let expected_status = if code.is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(response.headers()["x-wam-trace-id"], trace);
+            if code.is_some() {
+                assert_eq!(
+                    response.headers()["content-type"],
+                    if sse {
+                        "text/event-stream"
+                    } else {
+                        "application/json; charset=utf-8"
+                    }
+                );
+            }
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains("private-sentinel"));
+            if let Some(code) = code {
+                let body = if sse {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap()
+                } else {
+                    text
+                };
+                let value: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(value["id"], message["id"]);
+                assert_eq!(value["error"]["code"], *code);
+                assert_eq!(value["error"]["data"]["trace_id"], trace);
+                assert_eq!(value["error"]["data"]["error_reason"], *reason);
+            } else {
+                assert!(text.is_empty());
+            }
+            diagnostics.flush().unwrap();
+            let rows = diagnostics.recent(100).unwrap();
+            let row = rows.iter().find(|row| row.trace_id == trace).unwrap();
+            assert_eq!(row.kind, "request");
+            assert_eq!(row.source, Source::Mcp);
+            assert_eq!(row.operation, Operation::Unknown);
+            assert_eq!(row.error_code, Some(ErrorCode::InvalidInput));
+            assert_eq!(row.status_code, Some(expected_status.as_u16()));
+            let stored = serde_json::to_value(row).unwrap();
+            assert_eq!(stored["mcp_rpc_error_reason"], *reason);
+            assert!(stored.get("error_reason").is_none());
+            assert!(!stored.to_string().contains("private-sentinel"));
+        }
+    }
 }
 
 #[tokio::test]

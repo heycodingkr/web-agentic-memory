@@ -8,8 +8,8 @@ pub mod stdio;
 use serde_json::{Value, json};
 use wam_client::{ApiError, DiagnosticError, DiagnosticOperation, WamApi};
 use wam_contracts::{
-    CONTRIBUTION_CONSENT_VERSION, CreateContributionRequest, ExpandErrorReason, MemoryOutcome,
-    OutcomeReportRequest, RecallRequest,
+    CONTRIBUTION_CONSENT_VERSION, CreateContributionRequest, ExpandErrorReason, McpRpcErrorReason,
+    MemoryOutcome, OutcomeReportRequest, RecallRequest,
 };
 
 pub const SERVER_NAME: &str = "web-agentic-memory";
@@ -182,23 +182,29 @@ fn valid_request_id(id: &Value) -> bool {
 }
 
 pub async fn handle_message<C: WamApi + ?Sized>(client: &C, message: Value) -> Option<Value> {
-    dispatch_message(client, message, &mut None).await
+    handle_message_with_diagnostics(client, message).await.0
 }
 
-/// Returns the protocol response and the dispatcher's closed expand failure reason, if present.
-pub async fn handle_message_with_expand_reason<C: WamApi + ?Sized>(
+#[derive(Default)]
+pub struct DispatchDiagnostics {
+    pub expand_error_reason: Option<ExpandErrorReason>,
+    pub rpc_error_reason: Option<McpRpcErrorReason>,
+}
+
+/// Returns the protocol response with closed diagnostic metadata for the HTTP transport.
+pub async fn handle_message_with_diagnostics<C: WamApi + ?Sized>(
     client: &C,
     message: Value,
-) -> (Option<Value>, Option<ExpandErrorReason>) {
-    let mut reason = None;
-    let response = dispatch_message(client, message, &mut reason).await;
-    (response, reason)
+) -> (Option<Value>, DispatchDiagnostics) {
+    let mut diagnostics = DispatchDiagnostics::default();
+    let response = dispatch_message(client, message, &mut diagnostics).await;
+    (response, diagnostics)
 }
 
 async fn dispatch_message<C: WamApi + ?Sized>(
     client: &C,
     message: Value,
-    expand_error_reason: &mut Option<ExpandErrorReason>,
+    diagnostics: &mut DispatchDiagnostics,
 ) -> Option<Value> {
     let id = message.get("id").filter(|id| valid_request_id(id)).cloned();
     if !valid_request_shape(&message) {
@@ -246,6 +252,7 @@ async fn dispatch_message<C: WamApi + ?Sized>(
             let previous_trace = client.last_trace_id();
             let params = message.get("params").and_then(Value::as_object);
             let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+                diagnostics.rpc_error_reason = Some(McpRpcErrorReason::ToolNameRequired);
                 let trace = client
                     .report_diagnostic(DiagnosticOperation::Unknown, DiagnosticError::InvalidInput)
                     .await;
@@ -364,6 +371,7 @@ async fn dispatch_message<C: WamApi + ?Sized>(
                     Err(error) => Err(input_failure(error)),
                 },
                 _ => {
+                    diagnostics.rpc_error_reason = Some(McpRpcErrorReason::UnknownTool);
                     let trace = client
                         .report_diagnostic(
                             DiagnosticOperation::Unknown,
@@ -382,7 +390,7 @@ async fn dispatch_message<C: WamApi + ?Sized>(
                     }
                 }),
                 Err(failure) => {
-                    *expand_error_reason = failure.reason;
+                    diagnostics.expand_error_reason = failure.reason;
                     let current_trace = client.last_trace_id();
                     let trace = if current_trace.is_some() && current_trace != previous_trace {
                         current_trace
@@ -405,6 +413,7 @@ async fn dispatch_message<C: WamApi + ?Sized>(
             })
         }
         _ => {
+            diagnostics.rpc_error_reason = Some(McpRpcErrorReason::MethodNotFound);
             let trace = client
                 .report_diagnostic(DiagnosticOperation::Unknown, DiagnosticError::InvalidInput)
                 .await;
@@ -915,7 +924,7 @@ mod tests {
             ),
             ("web_memory_expand", json!({"memory_id":"mem-1","level":2})),
         ] {
-            let (response, reason) = handle_message_with_expand_reason(
+            let (response, diagnostics) = handle_message_with_diagnostics(
                 &StubApi,
                 json!({
                     "jsonrpc":"2.0","id":5,"method":"tools/call",
@@ -926,7 +935,8 @@ mod tests {
             let response = response.unwrap();
             assert_eq!(response["result"]["isError"], true);
             assert_eq!(response["result"]["_meta"]["trace_id"], "b".repeat(32));
-            assert_eq!(reason, None);
+            assert_eq!(diagnostics.expand_error_reason, None);
+            assert_eq!(diagnostics.rpc_error_reason, None);
         }
     }
 
